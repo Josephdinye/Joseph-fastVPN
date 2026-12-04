@@ -1,31 +1,65 @@
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [{
-    "port": 25340,
-    "protocol": "vless",
-    "settings": {
-      "clients": [{
-        "id": "bc120bf6-c780-4d6d-8134-25f045e997fd",
-        "flow": "xtls-rprx-vision"
-      }],
-      "decryption": "none"
-    },
-    "streamSettings": {
-      "network": "tcp",
-      "security": "reality",
-      "realitySettings": {
-        "show": false,
-        "dest": "https://apple.com",
-        "xver": 0,
-        "serverNames": ["www.apple.com", "apple.com"],
-        "privateKey": "kB-FisKZWxVg1MT9fPQVDqOE_smruCrvlPLJ0BNgulQ",
-        "shortIds": ["6ba85179e30d4fc2", "a1b2c3d4"]
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "port": 25340,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "bc120bf6-c780-4d6d-8134-25f045e997fd",
+            "flow": "xtls-rprx-vision"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "https://apple.com",
+          "xver": 0,
+          "serverNames": [
+            "www.apple.com",
+            "apple.com"
+          ],
+          "privateKey": "kB-FisKZWxVg1MT9fPQVDqOE_smruCrvlPLJ0BNgulQ",
+          "shortIds": [
+            "6ba85179e30d4fc2",
+            "a1b2c3d4"
+          ]
+        },
+        "sockopt": {
+          "tcpNoDelay": true,
+          "tcpKeepAliveIdle": 30
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
       }
-    },
-    "sniffing": {
-      "enabled": true,
-      "destOverride": ["http", "tls", "quic"]
     }
-  }],
-  "outbounds": [{ "protocol": "freedom" }]
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tcpNoDelay": true
+        }
+      }
+    }
+  ]
 }
