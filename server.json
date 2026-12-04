@@ -17,7 +17,7 @@
         "show": false,
         "dest": "https://apple.com",
         "xver": 0,
-        "serverNames": ["https://apple.com", "apple.com"],
+        "serverNames": ["www.apple.com", "apple.com"],
         "privateKey": "kB-FisKZWxVg1MT9fPQVDqOE_smruCrvlPLJ0BNgulQ",
         "shortIds": ["6ba85179e30d4fc2", "a1b2c3d4"]
       }
