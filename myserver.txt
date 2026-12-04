@@ -1,1 +1,1 @@
-vless://bc120bf6-c780-4d6d-8134-25f045e997fd@nl-ams03.altare.global:25340?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.apple.com&fp=firefox&pbk=_jAtRsnJQeeQATsJU_4cfeT1AFzA8NlKfOZzaX-Twic&sid=6ba85179e30d4fc2&spx=%2F&type=tcp#Altare-Shadow-AMS
+vless://bc120bf6-c780-4d6d-8134-25f045e997fd@nl-ams03.altare.global:25340?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.apple.com&fp=firefox&pbk=_jAtRsnJQeeQATsJU_4cfeT1AFzA8NlKfOZzaX-Twic&sid=6ba85179e30d4fc2&spx=%2F&type=tcp#🇳🇱 NL - Netherlands
