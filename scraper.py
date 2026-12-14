@@ -32,16 +32,14 @@ SOURCES = [
     "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/all/configs.txt",
     "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/vless.txt",
     "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
-    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/vless.txt",
     "https://raw.githubusercontent.com/indelingDanil/MyAppVPN/proxylist/output/filtered.txt",
     "https://raw.githubusercontent.com/ninjastrikers/Nexus-nodes/main/configs/all.txt",
 ]
 
 # Larger payload to trigger / detect the ~15-20 KB freeze
-TEST_URL = "https://www.gstatic.com/generate_204"          # still used for quick check
-LARGE_TEST_URL = "https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png"  # ~5-6 KB, we will request multiple times or use a bigger one if needed
-# Better large object (public, stable, >50 KB):
-LARGE_TEST_URL = "https://speed.cloudflare.com/__down?bytes=100000"  # ~100 KB
+TEST_URL = "https://www.gstatic.com/generate_204"          # used for follow-up stability check
+# ~150 KB public object for multi-stage DPI / freeze detection
+LARGE_TEST_URL = "https://speed.cloudflare.com/__down?bytes=150000"
 
 CONNECT_TIMEOUT = 4
 REQUEST_TIMEOUT = 12
@@ -242,6 +240,40 @@ def parse_line(line):
     return parser(line) if parser else None
 
 # ---------------------------------------------------------------------------
+# DPI priority scoring — validate strongest nodes first
+# ---------------------------------------------------------------------------
+def dpi_priority_score(uri: str) -> int:
+    """
+    Higher score = stronger DPI evasion characteristics.
+    Priority: Reality + XHTTP/SplitHTTP + Vision > Reality + Vision > Reality > TLS + XHTTP > rest.
+    """
+    u = uri.lower()
+    score = 0
+
+    if "security=reality" in u or "security%3dreality" in u:
+        score += 100
+    elif "security=tls" in u or "security%3dtls" in u:
+        score += 20
+
+    if "type=xhttp" in u or "type%3dxhttp" in u or "type=splithttp" in u or "type%3dsplithttp" in u:
+        score += 50
+    elif "type=ws" in u or "type%3dws" in u:
+        score += 10
+    elif "type=grpc" in u or "type%3dgrpc" in u:
+        score += 5
+
+    if "flow=xtls-rprx-vision" in u or "flow%3dxtls-rprx-vision" in u or "vision" in u:
+        score += 30
+
+    if "fp=chrome" in u or "fp%3dchrome" in u:
+        score += 5
+
+    if "mode=stream-one" in u or "mode%3dstream-one" in u:
+        score += 10
+
+    return score
+
+# ---------------------------------------------------------------------------
 # /24 diversity filter
 # ---------------------------------------------------------------------------
 def get_24(host):
@@ -310,7 +342,7 @@ def prefilter_reachable(configs, max_workers=PREFILTER_WORKERS, timeout=PREFILTE
     return reachable_lines, parsed_outbounds
 
 # ---------------------------------------------------------------------------
-# Validation (large payload)
+# Validation (multi-stage large payload + stability)
 # ---------------------------------------------------------------------------
 def build_test_config(outbound, local_port):
     return {
@@ -334,15 +366,32 @@ def wait_for_port(port, timeout_s):
     return False
 
 def request_through_proxy(port, timeout_s, url=LARGE_TEST_URL):
+    """
+    Multi-stage stability check against behavioral DPI:
+      1. Download ~150 KB payload (catches early freezes / size-based drops)
+      2. Pause 2 s (simulates idle / keep-alive behaviour)
+      3. Follow-up generate_204 request (catches post-handshake drops)
+    """
     proxy_handler = urllib.request.ProxyHandler({
         "http": f"http://127.0.0.1:{port}",
         "https": f"http://127.0.0.1:{port}",
     })
     opener = urllib.request.build_opener(proxy_handler)
+
+    # Stage 1 — large transfer
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with opener.open(req, timeout=timeout_s) as resp:
         data = resp.read()
-        return resp.status < 400 and len(data) > 20000   # must actually transfer >20 KB
+        if not (resp.status < 400 and len(data) > 100000):  # must transfer >100 KB of the 150 KB object
+            return False
+
+    # Stage 2 — short idle
+    time.sleep(2)
+
+    # Stage 3 — follow-up lightweight request
+    req2 = urllib.request.Request(TEST_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with opener.open(req2, timeout=timeout_s) as resp2:
+        return resp2.status < 400
 
 def validate_config(outbound, xray_bin, local_port):
     config_path = os.path.join(tempfile.gettempdir(), f"xray-validate-{local_port}.json")
@@ -374,58 +423,54 @@ def validate_config(outbound, xray_bin, local_port):
             pass
 
 # ---------------------------------------------------------------------------
-# URI rewriting for final output (recommend XHTTP stream-one + padding)
+# Clean output formatting (padding only on genuine XHTTP/SplitHTTP nodes)
 # ---------------------------------------------------------------------------
-def rewrite_uri_for_xhttp(original_uri):
-    """Rewrite a working Reality TCP URI to recommend XHTTP stream-one + padding.
-    Client apps that support it will use the better framing; others can still fall back.
+def format_output_uri(uri: str) -> str:
+    """
+    Inject xPaddingBytes extra parameter only onto real XHTTP / SplitHTTP URIs.
+    Leaves TCP/WS/gRPC/Reality-TCP URIs untouched. No forced type= rewrite.
     """
     try:
-        if "security=reality" not in original_uri.lower() and "security%3Dreality" not in original_uri.lower():
-            return original_uri
+        lower = uri.lower()
+        is_xhttp = (
+            "type=xhttp" in lower or "type%3dxhttp" in lower or
+            "type=splithttp" in lower or "type%3dsplithttp" in lower
+        )
+        if not is_xhttp:
+            return uri
 
-        parsed = urllib.parse.urlsplit(original_uri)
+        parsed = urllib.parse.urlsplit(uri)
         qs = urllib.parse.parse_qs(parsed.query)
 
-        # Force xhttp + stream-one
-        qs["type"] = ["xhttp"]
-        qs["mode"] = ["stream-one"]
-        # Keep existing path or set a neutral one
-        if "path" not in qs:
-            qs["path"] = ["/"]
-        # Recommend padding (some clients read extra params)
-        qs["xPaddingBytes"] = ["100-500"]
-
-        # Clean up old tcp/net
-        qs.pop("net", None)
+        # Ensure padding is present (JSON-style extra for clients that understand it)
+        if "extra" not in qs:
+            # Some clients accept the flat param; others expect JSON in extra=
+            qs["extra"] = [json.dumps({"xPaddingBytes": "100-500"})]
+        # Also keep the flat form for broader compatibility
+        if "xPaddingBytes" not in qs:
+            qs["xPaddingBytes"] = ["100-500"]
 
         new_query = urllib.parse.urlencode({k: v[0] for k, v in qs.items()}, doseq=False)
-        new_uri = urllib.parse.urlunsplit((
+        return urllib.parse.urlunsplit((
             parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment
         ))
-        return new_uri
     except Exception:
-        return original_uri
+        return uri
 
 def write_and_exit(working_configs, reason):
-    # Prefer original working URIs; optionally emit XHTTP-rewritten variants
-    final = []
-    for uri in working_configs:
-        final.append(uri)
-        # Also emit a recommended XHTTP version for Reality nodes
-        if "reality" in uri.lower() and "xhttp" not in uri.lower():
-            xhttp_ver = rewrite_uri_for_xhttp(uri)
-            if xhttp_ver != uri:
-                final.append(xhttp_ver + "  # recommended XHTTP stream-one variant (server must support it)")
+    # Sort strongest DPI-evading nodes first, then format
+    sorted_uris = sorted(working_configs, key=dpi_priority_score, reverse=True)
+    final = [format_output_uri(uri) for uri in sorted_uris]
 
     with open("configs.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(final))
-    print(f"{reason} Wrote {len(working_configs)} working configs (+ XHTTP recommendations) to configs.txt.")
+    print(f"{reason} Wrote {len(working_configs)} working configs (sorted strongest→weakest) to configs.txt.")
     os._exit(0)
 
 def validate_all(parsed_outbounds, xray_bin, max_workers=VALIDATE_WORKERS):
     working = []
-    lines = list(parsed_outbounds.keys())
+    # Priority order: validate high-score (Reality+XHTTP/Vision) nodes first
+    lines = sorted(parsed_outbounds.keys(), key=dpi_priority_score, reverse=True)
     base_port = 21000
     pool = ThreadPoolExecutor(max_workers=max_workers)
     futures = {}
@@ -484,7 +529,7 @@ def main():
     if time_remaining() <= 0:
         write_and_exit([], "Ran out of time during diversity filter.")
 
-    print("Step 4: full validation with large payload (>20 KB transfer required)...")
+    print("Step 4: full validation with multi-stage payload (150 KB + stability check)...")
     final_outbounds = {line: parsed_outbounds[line] for line in diversified if line in parsed_outbounds}
     working_configs = validate_all(final_outbounds, xray_bin)
     write_and_exit(working_configs, "Finished full validation pass.")
