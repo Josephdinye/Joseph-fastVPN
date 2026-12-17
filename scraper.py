@@ -2,6 +2,7 @@
 """
 scraper.py — VLESS collector optimized against TSPU-style behavioral DPI
 (Reality + chrome fingerprint + XHTTP stream-one preference + padding + /24 diversity)
+Real exit country is detected through the live tunnel; nodes without a confirmed country are dropped.
 """
 
 import urllib.request
@@ -19,6 +20,7 @@ import zipfile
 import tempfile
 import platform
 import ipaddress
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 
@@ -50,6 +52,23 @@ MAX_PER_24 = 5                    # diversity limit
 XRAY_DIR = os.path.join(tempfile.gettempdir(), "xray-validator-bin")
 SCRIPT_DEADLINE_SECONDS = 28 * 60
 SCRIPT_START_TIME = time.time()
+
+# Country detection settings
+COUNTRY_TIMEOUT = 5.0
+COUNTRY_TUNNEL_ROUNDS = 2
+COUNTRY_DIRECT_ROUNDS = 2
+INVALID_CODES = {"XX", "T1", "ZZ", "AA", "A1", "A2", "O1"}
+CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+_country_cache = {}
+_country_lock = threading.Lock()
+_direct_lock = threading.Lock()
+_direct_last_call = 0.0
+DIRECT_MIN_GAP = 0.15
+
+# Filled during validation: original uri -> country code
+COUNTRY_BY_LINE = {}
+
 
 def time_remaining():
     return SCRIPT_DEADLINE_SECONDS - (time.time() - SCRIPT_START_TIME)
@@ -240,29 +259,152 @@ def parse_line(line):
     return parser(line) if parser else None
 
 # ---------------------------------------------------------------------------
-# GeoIP country lookup
+# Country detection (real exit country through the tunnel)
 # ---------------------------------------------------------------------------
-def get_country(ip: str) -> tuple[str, str]:
-    """Returns (iso_code, flag_emoji) or ('XX', '') on failure"""
-    if not ip:
-        return "XX", ""
-    try:
-        url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
-        with urllib.request.urlopen(url, timeout=3) as r:
-            data = json.loads(r.read().decode())
-            if data.get("status") == "success":
-                code = data["countryCode"].upper()
-                flag = "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
-                return code, flag
-    except Exception:
-        pass
-    return "XX", ""
-
-def resolve_ip(host: str) -> str | None:
+def resolve_ip(host):
     try:
         return socket.gethostbyname(host)
     except Exception:
         return None
+
+
+def code_to_flag(code):
+    return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
+
+
+def _valid_code(value):
+    if not isinstance(value, str):
+        return None
+    code = value.strip().upper()
+    if CODE_RE.match(code) and code not in INVALID_CODES:
+        return code
+    return None
+
+
+def _json_field(body, *keys):
+    try:
+        data = json.loads(body)
+    except Exception:
+        return None
+    for key in keys:
+        if isinstance(data, dict) and data.get(key):
+            return str(data[key])
+    return None
+
+
+def _parse_cf_trace(body):
+    code = ip = None
+    for line in body.splitlines():
+        if line.startswith("loc="):
+            code = _valid_code(line[4:])
+        elif line.startswith("ip="):
+            ip = line[3:].strip()
+    return code, ip
+
+
+def _parse_provider(kind, body):
+    if kind == "cf":
+        return _parse_cf_trace(body)
+    if kind == "text":
+        return _valid_code(body.strip()), None
+    if kind.startswith("json:"):
+        field = kind.split(":", 1)[1]
+        ip = _json_field(body, "ip", "query")
+        return _valid_code(_json_field(body, field)), ip
+    return None, None
+
+
+# Queried THROUGH the tunnel: they report the real exit IP country.
+TUNNEL_PROVIDERS = [
+    ("https://www.cloudflare.com/cdn-cgi/trace", "cf"),
+    ("https://api.country.is/", "json:country"),
+    ("https://ipwho.is/", "json:country_code"),
+    ("https://ipinfo.io/country", "text"),
+    ("https://ipapi.co/country/", "text"),
+]
+
+# Queried DIRECTLY by IP: fallback only.
+DIRECT_PROVIDERS = [
+    ("https://api.country.is/{ip}", "json:country"),
+    ("https://ipwho.is/{ip}", "json:country_code"),
+    ("https://ipinfo.io/{ip}/country", "text"),
+    ("https://ipapi.co/{ip}/country/", "text"),
+    ("http://ip-api.com/json/{ip}?fields=status,countryCode", "json:countryCode"),
+]
+
+
+def http_get_via_proxy(port, url, timeout, max_bytes=None):
+    proxy_handler = urllib.request.ProxyHandler({
+        "http": f"http://127.0.0.1:{port}",
+        "https": f"http://127.0.0.1:{port}",
+    })
+    opener = urllib.request.build_opener(proxy_handler)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read(max_bytes) if max_bytes else resp.read()
+            return 200 <= resp.status < 400, body
+    except Exception:
+        return False, b""
+
+
+def country_via_tunnel(port):
+    for _ in range(COUNTRY_TUNNEL_ROUNDS):
+        for url, kind in TUNNEL_PROVIDERS:
+            ok, body = http_get_via_proxy(port, url, COUNTRY_TIMEOUT, max_bytes=4096)
+            if not ok or not body:
+                continue
+            code, ip = _parse_provider(kind, body.decode("utf-8", errors="ignore"))
+            if code:
+                return code, ip
+    return None, None
+
+
+def _direct_fetch(url):
+    global _direct_last_call
+    with _direct_lock:
+        wait = DIRECT_MIN_GAP - (time.time() - _direct_last_call)
+        if wait > 0:
+            time.sleep(wait)
+        _direct_last_call = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=COUNTRY_TIMEOUT) as r:
+            return r.read(4096).decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+
+
+def country_via_direct(ip):
+    if not ip:
+        return None
+    with _country_lock:
+        cached = _country_cache.get(ip)
+    if cached:
+        return cached
+
+    for round_no in range(COUNTRY_DIRECT_ROUNDS):
+        for template, kind in DIRECT_PROVIDERS:
+            body = _direct_fetch(template.format(ip=ip))
+            if not body:
+                continue
+            code, _ = _parse_provider(kind, body)
+            if code:
+                with _country_lock:
+                    _country_cache[ip] = code
+                return code
+        time.sleep(0.5 * (round_no + 1))
+    return None
+
+
+def detect_country(port, node_ip):
+    """Returns a 2 letter country code, or None if no real country could be confirmed."""
+    code, exit_ip = country_via_tunnel(port)
+    if not code:
+        code = country_via_direct(exit_ip or node_ip)
+    if not code and exit_ip and node_ip and exit_ip != node_ip:
+        code = country_via_direct(node_ip)
+    return code
 
 # ---------------------------------------------------------------------------
 # DPI priority scoring — validate strongest nodes first
@@ -367,7 +509,7 @@ def prefilter_reachable(configs, max_workers=PREFILTER_WORKERS, timeout=PREFILTE
     return reachable_lines, parsed_outbounds
 
 # ---------------------------------------------------------------------------
-# Validation (multi-stage large payload + stability)
+# Validation (multi-stage large payload + stability + country)
 # ---------------------------------------------------------------------------
 def build_test_config(outbound, local_port):
     return {
@@ -419,6 +561,7 @@ def request_through_proxy(port, timeout_s, url=LARGE_TEST_URL):
         return resp2.status < 400
 
 def validate_config(outbound, xray_bin, local_port):
+    """Returns the 2 letter country code if the node works AND its country is confirmed, else None."""
     config_path = os.path.join(tempfile.gettempdir(), f"xray-validate-{local_port}.json")
     process = None
     try:
@@ -431,10 +574,15 @@ def validate_config(outbound, xray_bin, local_port):
             stderr=subprocess.DEVNULL
         )
         if not wait_for_port(local_port, CONNECT_TIMEOUT):
-            return False
-        return request_through_proxy(local_port, REQUEST_TIMEOUT)
+            return None
+        if not request_through_proxy(local_port, REQUEST_TIMEOUT):
+            return None
+
+        # Node works. Now find its real exit country through the live tunnel.
+        host, _ = extract_host_port(outbound)
+        return detect_country(local_port, resolve_ip(host))
     except Exception:
-        return False
+        return None
     finally:
         if process:
             process.kill()
@@ -450,18 +598,15 @@ def validate_config(outbound, xray_bin, local_port):
 # ---------------------------------------------------------------------------
 # Clean output formatting (padding only on genuine XHTTP/SplitHTTP nodes)
 # ---------------------------------------------------------------------------
-def format_output_uri(uri: str) -> str:
+def format_output_uri(uri: str, code: str) -> str:
     """
     Inject xPaddingBytes extra parameter only onto real XHTTP / SplitHTTP URIs.
     Leaves TCP/WS/gRPC/Reality-TCP URIs untouched. No forced type= rewrite.
-    Also rewrites the fragment with the real country code + flag.
+    Rewrites the fragment with the real country code + flag.
     """
     try:
-        # Resolve real country from the host IP
         parsed = urllib.parse.urlsplit(uri)
-        host = parsed.hostname
-        ip = resolve_ip(host) if host else None
-        code, flag = get_country(ip)
+        flag = code_to_flag(code)
 
         lower = uri.lower()
         is_xhttp = (
@@ -485,16 +630,26 @@ def format_output_uri(uri: str) -> str:
             parsed.scheme, parsed.netloc, parsed.path, new_query, new_fragment
         ))
     except Exception:
-        return uri
+        return ""
 
 def write_and_exit(working_configs, reason):
+    # Keep only nodes with a confirmed real country
+    confirmed = [u for u in working_configs if COUNTRY_BY_LINE.get(u)]
+    skipped = len(working_configs) - len(confirmed)
+    if skipped:
+        print(f"Dropped {skipped} nodes without a confirmed country.")
+
     # Sort strongest DPI-evading nodes first, then format
-    sorted_uris = sorted(working_configs, key=dpi_priority_score, reverse=True)
-    final = [format_output_uri(uri) for uri in sorted_uris]
+    sorted_uris = sorted(confirmed, key=dpi_priority_score, reverse=True)
+    final = []
+    for uri in sorted_uris:
+        formatted = format_output_uri(uri, COUNTRY_BY_LINE[uri])
+        if formatted:
+            final.append(formatted)
 
     with open("configs.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(final))
-    print(f"{reason} Wrote {len(working_configs)} working configs (sorted strongest→weakest) to configs.txt.")
+    print(f"{reason} Wrote {len(final)} working configs (sorted strongest→weakest) to configs.txt.")
     os._exit(0)
 
 def validate_all(parsed_outbounds, xray_bin, max_workers=VALIDATE_WORKERS):
@@ -514,13 +669,15 @@ def validate_all(parsed_outbounds, xray_bin, max_workers=VALIDATE_WORKERS):
         done_count += 1
         line = futures[future]
         try:
-            ok = future.result()
+            code = future.result()
         except Exception:
-            ok = False
-        status = "OK" if ok else "dead"
-        print(f"[{done_count}/{total}] {status}: {line[:90]}...")
-        if ok:
+            code = None
+        if code:
+            COUNTRY_BY_LINE[line] = code
             working.append(line)
+            print(f"[{done_count}/{total}] OK {code}: {line[:90]}...")
+        else:
+            print(f"[{done_count}/{total}] dead: {line[:90]}...")
         if time_remaining() <= 0:
             print("Time budget exhausted, stopping early.")
             pool.shutdown(wait=False, cancel_futures=True)
@@ -559,7 +716,7 @@ def main():
     if time_remaining() <= 0:
         write_and_exit([], "Ran out of time during diversity filter.")
 
-    print("Step 4: full validation with multi-stage payload (150 KB + stability check)...")
+    print("Step 4: full validation with multi-stage payload (150 KB + stability check + country)...")
     final_outbounds = {line: parsed_outbounds[line] for line in diversified if line in parsed_outbounds}
     working_configs = validate_all(final_outbounds, xray_bin)
     write_and_exit(working_configs, "Finished full validation pass.")
