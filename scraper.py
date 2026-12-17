@@ -2,7 +2,8 @@
 """
 scraper.py — VLESS collector optimized against TSPU-style behavioral DPI
 (Reality + chrome fingerprint + XHTTP stream-one preference + padding + /24 diversity)
-Real exit country is detected through the live tunnel; nodes without a confirmed country are dropped.
+Real exit country is detected through the live tunnel. If a working node's country
+cannot be confirmed, the node is still kept and its original label is left unchanged.
 """
 
 import urllib.request
@@ -66,7 +67,7 @@ _direct_lock = threading.Lock()
 _direct_last_call = 0.0
 DIRECT_MIN_GAP = 0.15
 
-# Filled during validation: original uri -> country code
+# Filled during validation: original uri -> country code ("" when unknown)
 COUNTRY_BY_LINE = {}
 
 
@@ -561,7 +562,11 @@ def request_through_proxy(port, timeout_s, url=LARGE_TEST_URL):
         return resp2.status < 400
 
 def validate_config(outbound, xray_bin, local_port):
-    """Returns the 2 letter country code if the node works AND its country is confirmed, else None."""
+    """
+    Returns None if the node is dead.
+    Returns the 2 letter country code if the node works and its country is confirmed.
+    Returns "" if the node works but its country could not be confirmed (node is still kept).
+    """
     config_path = os.path.join(tempfile.gettempdir(), f"xray-validate-{local_port}.json")
     process = None
     try:
@@ -578,9 +583,13 @@ def validate_config(outbound, xray_bin, local_port):
         if not request_through_proxy(local_port, REQUEST_TIMEOUT):
             return None
 
-        # Node works. Now find its real exit country through the live tunnel.
-        host, _ = extract_host_port(outbound)
-        return detect_country(local_port, resolve_ip(host))
+        # Node works. Try to find its real exit country through the live tunnel.
+        # A failed lookup never drops the node.
+        try:
+            host, _ = extract_host_port(outbound)
+            return detect_country(local_port, resolve_ip(host)) or ""
+        except Exception:
+            return ""
     except Exception:
         return None
     finally:
@@ -602,11 +611,11 @@ def format_output_uri(uri: str, code: str) -> str:
     """
     Inject xPaddingBytes extra parameter only onto real XHTTP / SplitHTTP URIs.
     Leaves TCP/WS/gRPC/Reality-TCP URIs untouched. No forced type= rewrite.
-    Rewrites the fragment with the real country code + flag.
+    Rewrites the fragment with the real country code + flag when the country is known.
+    When it is unknown, the original fragment is left exactly as it was.
     """
     try:
         parsed = urllib.parse.urlsplit(uri)
-        flag = code_to_flag(code)
 
         lower = uri.lower()
         is_xhttp = (
@@ -625,27 +634,33 @@ def format_output_uri(uri: str, code: str) -> str:
                 qs["xPaddingBytes"] = ["100-500"]
 
         new_query = urllib.parse.urlencode({k: v[0] for k, v in qs.items()}, doseq=False)
-        new_fragment = f"{code} {flag}"
+
+        if code:
+            new_fragment = f"{code} {code_to_flag(code)}"
+        else:
+            new_fragment = parsed.fragment  # keep the node's own original label
+
         return urllib.parse.urlunsplit((
             parsed.scheme, parsed.netloc, parsed.path, new_query, new_fragment
         ))
     except Exception:
-        return ""
+        return uri  # never lose a working node because of formatting
 
 def write_and_exit(working_configs, reason):
-    # Keep only nodes with a confirmed real country
-    confirmed = [u for u in working_configs if COUNTRY_BY_LINE.get(u)]
-    skipped = len(working_configs) - len(confirmed)
-    if skipped:
-        print(f"Dropped {skipped} nodes without a confirmed country.")
-
     # Sort strongest DPI-evading nodes first, then format
-    sorted_uris = sorted(confirmed, key=dpi_priority_score, reverse=True)
+    sorted_uris = sorted(working_configs, key=dpi_priority_score, reverse=True)
     final = []
+    unknown = 0
     for uri in sorted_uris:
-        formatted = format_output_uri(uri, COUNTRY_BY_LINE[uri])
+        code = COUNTRY_BY_LINE.get(uri, "")
+        if not code:
+            unknown += 1
+        formatted = format_output_uri(uri, code)
         if formatted:
             final.append(formatted)
+
+    if unknown:
+        print(f"{unknown} working nodes kept with their original label (country not confirmed).")
 
     with open("configs.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(final))
@@ -672,10 +687,11 @@ def validate_all(parsed_outbounds, xray_bin, max_workers=VALIDATE_WORKERS):
             code = future.result()
         except Exception:
             code = None
-        if code:
+        if code is not None:
+            # Working node. code may be "" when the country is unknown.
             COUNTRY_BY_LINE[line] = code
             working.append(line)
-            print(f"[{done_count}/{total}] OK {code}: {line[:90]}...")
+            print(f"[{done_count}/{total}] OK {code or 'original label'}: {line[:90]}...")
         else:
             print(f"[{done_count}/{total}] dead: {line[:90]}...")
         if time_remaining() <= 0:
