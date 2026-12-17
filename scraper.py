@@ -240,6 +240,31 @@ def parse_line(line):
     return parser(line) if parser else None
 
 # ---------------------------------------------------------------------------
+# GeoIP country lookup
+# ---------------------------------------------------------------------------
+def get_country(ip: str) -> tuple[str, str]:
+    """Returns (iso_code, flag_emoji) or ('XX', '') on failure"""
+    if not ip:
+        return "XX", ""
+    try:
+        url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
+        with urllib.request.urlopen(url, timeout=3) as r:
+            data = json.loads(r.read().decode())
+            if data.get("status") == "success":
+                code = data["countryCode"].upper()
+                flag = "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
+                return code, flag
+    except Exception:
+        pass
+    return "XX", ""
+
+def resolve_ip(host: str) -> str | None:
+    try:
+        return socket.gethostbyname(host)
+    except Exception:
+        return None
+
+# ---------------------------------------------------------------------------
 # DPI priority scoring — validate strongest nodes first
 # ---------------------------------------------------------------------------
 def dpi_priority_score(uri: str) -> int:
@@ -429,30 +454,35 @@ def format_output_uri(uri: str) -> str:
     """
     Inject xPaddingBytes extra parameter only onto real XHTTP / SplitHTTP URIs.
     Leaves TCP/WS/gRPC/Reality-TCP URIs untouched. No forced type= rewrite.
+    Also rewrites the fragment with the real country code + flag.
     """
     try:
+        # Resolve real country from the host IP
+        parsed = urllib.parse.urlsplit(uri)
+        host = parsed.hostname
+        ip = resolve_ip(host) if host else None
+        code, flag = get_country(ip)
+
         lower = uri.lower()
         is_xhttp = (
             "type=xhttp" in lower or "type%3dxhttp" in lower or
             "type=splithttp" in lower or "type%3dsplithttp" in lower
         )
-        if not is_xhttp:
-            return uri
 
-        parsed = urllib.parse.urlsplit(uri)
         qs = urllib.parse.parse_qs(parsed.query)
 
-        # Ensure padding is present (JSON-style extra for clients that understand it)
-        if "extra" not in qs:
-            # Some clients accept the flat param; others expect JSON in extra=
-            qs["extra"] = [json.dumps({"xPaddingBytes": "100-500"})]
-        # Also keep the flat form for broader compatibility
-        if "xPaddingBytes" not in qs:
-            qs["xPaddingBytes"] = ["100-500"]
+        if is_xhttp:
+            # Ensure padding is present (JSON-style extra for clients that understand it)
+            if "extra" not in qs:
+                qs["extra"] = [json.dumps({"xPaddingBytes": "100-500"})]
+            # Also keep the flat form for broader compatibility
+            if "xPaddingBytes" not in qs:
+                qs["xPaddingBytes"] = ["100-500"]
 
         new_query = urllib.parse.urlencode({k: v[0] for k, v in qs.items()}, doseq=False)
+        new_fragment = f"{code} {flag}"
         return urllib.parse.urlunsplit((
-            parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment
+            parsed.scheme, parsed.netloc, parsed.path, new_query, new_fragment
         ))
     except Exception:
         return uri
