@@ -4,6 +4,7 @@ scraper.py — VLESS collector optimized against TSPU-style behavioral DPI
 (Reality + chrome fingerprint + XHTTP stream-one preference + padding + /24 diversity)
 Real exit country is detected through the live tunnel. If a working node's country
 cannot be confirmed, the node is still kept and its original label is left unchanged.
+Nodes behind Cloudflare (by IP range or SNI) are ranked last, or dropped if CF_MODE is "drop".
 """
 
 import urllib.request
@@ -60,6 +61,26 @@ COUNTRY_TUNNEL_ROUNDS = 2
 COUNTRY_DIRECT_ROUNDS = 2
 INVALID_CODES = {"XX", "T1", "ZZ", "AA", "A1", "A2", "O1"}
 CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+# Cloudflare handling
+#   "deprioritize": Cloudflare nodes are validated and listed last (still kept as a backup)
+#   "drop":         Cloudflare nodes are removed before validation
+CF_MODE = "deprioritize"
+CF_PENALTY = 1000
+CF_IPS_URL = "https://www.cloudflare.com/ips-v4"
+CF_FALLBACK_V4 = [
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+]
+CF_DOMAINS = (
+    "cloudflare.com", "cloudflare.net", "cloudflare-dns.com", "cloudflare-ech.com",
+    "workers.dev", "pages.dev", "trycloudflare.com",
+)
+
+_cf_nets = []
+CF_LINES = set()   # filled after the reachability prefilter
 
 _country_cache = {}
 _country_lock = threading.Lock()
@@ -260,6 +281,80 @@ def parse_line(line):
     return parser(line) if parser else None
 
 # ---------------------------------------------------------------------------
+# Cloudflare detection (IP range + SNI/host domain)
+# ---------------------------------------------------------------------------
+def load_cloudflare_ranges():
+    """Download Cloudflare's current IPv4 ranges, falling back to the built in list."""
+    global _cf_nets
+    cidrs = []
+    try:
+        req = urllib.request.Request(CF_IPS_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            cidrs = [ln.strip() for ln in r.read().decode("utf-8", errors="ignore").splitlines() if ln.strip()]
+    except Exception as e:
+        print(f"Could not download Cloudflare ranges ({e}); using built in list.")
+
+    if not cidrs:
+        cidrs = CF_FALLBACK_V4
+
+    nets = []
+    for c in cidrs:
+        try:
+            nets.append(ipaddress.ip_network(c, strict=False))
+        except ValueError:
+            continue
+    _cf_nets = nets
+
+
+def ip_is_cloudflare(ip):
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in _cf_nets)
+
+
+def name_is_cloudflare(name):
+    n = (name or "").lower().rstrip(".")
+    if not n:
+        return False
+    return any(n == d or n.endswith("." + d) for d in CF_DOMAINS)
+
+
+def outbound_sni(outbound):
+    stream = outbound.get("streamSettings", {})
+    for key in ("realitySettings", "tlsSettings"):
+        section = stream.get(key) or {}
+        if section.get("serverName"):
+            return section["serverName"]
+    return ""
+
+
+def is_cloudflare_node(outbound):
+    host, _ = extract_host_port(outbound)
+    if name_is_cloudflare(outbound_sni(outbound)) or name_is_cloudflare(host):
+        return True
+    return ip_is_cloudflare(resolve_ip(host))
+
+
+def mark_cloudflare(lines, parsed_outbounds):
+    """Fill CF_LINES with every reachable line that sits behind Cloudflare."""
+    load_cloudflare_ranges()
+
+    def check(line):
+        try:
+            return line, is_cloudflare_node(parsed_outbounds[line])
+        except Exception:
+            return line, False
+
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        for line, flagged in pool.map(check, lines):
+            if flagged:
+                CF_LINES.add(line)
+
+# ---------------------------------------------------------------------------
 # Country detection (real exit country through the tunnel)
 # ---------------------------------------------------------------------------
 def resolve_ip(host):
@@ -414,6 +509,7 @@ def dpi_priority_score(uri: str) -> int:
     """
     Higher score = stronger DPI evasion characteristics.
     Priority: Reality + XHTTP/SplitHTTP + Vision > Reality + Vision > Reality > TLS + XHTTP > rest.
+    Nodes behind Cloudflare get a large penalty so they always come last.
     """
     u = uri.lower()
     score = 0
@@ -438,6 +534,9 @@ def dpi_priority_score(uri: str) -> int:
 
     if "mode=stream-one" in u or "mode%3dstream-one" in u:
         score += 10
+
+    if uri in CF_LINES:
+        score -= CF_PENALTY
 
     return score
 
@@ -464,8 +563,9 @@ def apply_subnet_limit(lines, parsed_outbounds, max_per_24=MAX_PER_24):
 
     selected = []
     for subnet, group in buckets.items():
-        # Prefer Reality + any XHTTP if present, otherwise just take first N
+        # Non Cloudflare first, then Reality, then any XHTTP, otherwise just take first N
         group.sort(key=lambda l: (
+            1 if l in CF_LINES else 0,
             0 if "reality" in l.lower() else 1,
             0 if "xhttp" in l.lower() or "splithttp" in l.lower() else 1
         ))
@@ -647,7 +747,7 @@ def format_output_uri(uri: str, code: str) -> str:
         return uri  # never lose a working node because of formatting
 
 def write_and_exit(working_configs, reason):
-    # Sort strongest DPI-evading nodes first, then format
+    # Sort strongest DPI-evading nodes first (Cloudflare nodes last), then format
     sorted_uris = sorted(working_configs, key=dpi_priority_score, reverse=True)
     final = []
     unknown = 0
@@ -662,6 +762,10 @@ def write_and_exit(working_configs, reason):
     if unknown:
         print(f"{unknown} working nodes kept with their original label (country not confirmed).")
 
+    cf_working = sum(1 for u in working_configs if u in CF_LINES)
+    if cf_working:
+        print(f"{cf_working} working nodes are behind Cloudflare and were placed last.")
+
     with open("configs.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(final))
     print(f"{reason} Wrote {len(final)} working configs (sorted strongest→weakest) to configs.txt.")
@@ -669,7 +773,7 @@ def write_and_exit(working_configs, reason):
 
 def validate_all(parsed_outbounds, xray_bin, max_workers=VALIDATE_WORKERS):
     working = []
-    # Priority order: validate high-score (Reality+XHTTP/Vision) nodes first
+    # Priority order: validate high-score (Reality+XHTTP/Vision) nodes first, Cloudflare nodes last
     lines = sorted(parsed_outbounds.keys(), key=dpi_priority_score, reverse=True)
     base_port = 21000
     pool = ThreadPoolExecutor(max_workers=max_workers)
@@ -724,6 +828,16 @@ def main():
 
     if not reachable_lines:
         write_and_exit([], "No candidates passed reachability.")
+
+    print("Step 3a: detecting Cloudflare nodes...")
+    mark_cloudflare(reachable_lines, parsed_outbounds)
+    print(f"{len(CF_LINES)} of {len(reachable_lines)} reachable nodes are behind Cloudflare "
+          f"(mode: {CF_MODE}).")
+    if CF_MODE == "drop":
+        reachable_lines = [l for l in reachable_lines if l not in CF_LINES]
+        print(f"{len(reachable_lines)} left after removing Cloudflare nodes.")
+        if not reachable_lines:
+            write_and_exit([], "Only Cloudflare nodes were reachable.")
 
     print(f"Step 3b: applying /24 diversity limit (max {MAX_PER_24} per subnet)...")
     diversified = apply_subnet_limit(reachable_lines, parsed_outbounds)
